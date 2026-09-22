@@ -58,7 +58,7 @@ endif()
 file(GLOB ITOA_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/*.cpp")
 # The zmij variant TUs are compiled separately, each pinned to its own
 # microarchitecture level (below), so keep them out of the -march=native target.
-list(FILTER ITOA_SOURCES EXCLUDE REGEX "/(zmij_(scalar|x64_v1|x64_v2|x64_v3|x64_v4|x64_native|neon|neon_shim))\\.cpp$")
+list(FILTER ITOA_SOURCES EXCLUDE REGEX "/(zmij_(scalar|x64_v1|x64_v2|x64_v3|x64_v4|x64_native|neon|neon_shim|jeaiii))\\.cpp$")
 
 add_executable(itoa ${ITOA_SOURCES})
 target_include_directories(itoa PRIVATE "${CMAKE_SOURCE_DIR}/src")
@@ -128,6 +128,10 @@ else()
         message(STATUS "Host cannot execute AVX-512; skipping the zmij v4 tier")
     endif()
     add_zmij_variant(zmij_x64_native "-march=native;-mtune=native")
+
+    # The scalar jeaiii chain for the 32-bit body (see ZMIJ_U32_JEAIII).
+    # Pinned to v2 so u32/i32 compare against zmij_x64_v2.
+    add_zmij_variant(zmij_jeaiii          -march=x86-64-v2)
 
     # zmij's NEON path, lowered to SSE by Intel's neon2sse header so it can be
     # benchmarked beside the x64 tiers. Off by default: it needs the header

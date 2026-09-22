@@ -94,6 +94,35 @@ static_assert(!ZMIJ_USE_AVX2_U64_FP || ZMIJ_USE_AVX2);
 #  define ZMIJ_USE_U64_SPLIT12 0
 #endif
 
+// Replaces the 32-bit body with a scalar jeaiii fraction chain.
+//
+// The value is first left-aligned to the ten-digit field, which turns its
+// leading zeros into trailing ones -- and trailing zeros need no handling at
+// all, since they land past the returned pointer where the buffer contract
+// leaves the bytes unspecified. Every digit pair is then whole and all five
+// two-byte stores sit at constant offsets: no shift, no clamp, no case where
+// a pair straddles the first significant digit.
+//
+// The alignment is not a separate step. Scaling a len-digit value to the
+// field and then dividing by 1e8 to expose the leading pair is one
+// operation, a multiply by 10^(2 - len), so a single multiply does both and
+// hands back the leading pair above bit 57 with the other eight digits as
+// the fraction below it -- exactly where the x100 steps want them. The
+// per-length multipliers live in static_data so they load off the same
+// pinned base pointer as the digit-count table.
+//
+// No SIMD, so this is selectable at every ISA level. It measures faster than
+// the SSE4.1 body it replaces on both compilers.
+//
+// The digit pairs come from a copy of digits2 inside static_data, so their
+// reads share that pinned base pointer rather than needing an address of
+// their own, and they move four bytes at a time -- the pair plus the two
+// characters after it, which the next store overwrites. The table is padded
+// so the last entry's over-read stays inside it.
+#ifndef ZMIJ_U32_JEAIII
+#  define ZMIJ_U32_JEAIII 0
+#endif
+
 #ifdef __x86_64__
 #  define ZMIJ_X86_64 1
 #else
@@ -319,6 +348,44 @@ constexpr uint32_t div10_sig = (1 << div10_exp) / 10 + 1;
 constexpr uint32_t neg10 = (1 << 8) - 10;
 
 constexpr uint64_t zeros = 0x0101010101010101u * '0';
+
+// Per-length multipliers for the 32-bit chain: entry len is
+// ceil(2^57 * 10^(2 - len)), which both left-aligns a len-digit value to the
+// ten-digit field and divides by 1e8 to lift its leading pair above bit 57.
+//
+// At that fixed point the multiplier fits in 64 bits for every length, and
+// so does the product: it is under 100 * 2^57 by construction, because the
+// aligned field's leading pair is at most 99. Precision holds only because a
+// uint32 stops at 4.29e9 rather than 1e10 -- the multiplier's rounding slip
+// is under 1 ulp, so the error reaching the last digit is
+// value * slip / 2^57, which at ten digits is 4.29e9 * 0.2414 / 2^57, just
+// inside the 1e-8 it has to stay under. Verified exhaustively over the whole
+// 32-bit range.
+struct u32_align_muls {
+  uint64_t entries[11] = {};
+  constexpr u32_align_muls() {
+    for (int len = 1; len <= 10; ++len) {
+      uint64_t pow = 1;
+      for (int k = 0; k < (len > 2 ? len - 2 : 2 - len); ++k) pow *= 10;
+      entries[len] = len <= 2 ? (uint64_t(1) << 57) * pow
+                              : ((uint64_t(1) << 57) + pow - 1) / pow;
+    }
+  }
+};
+// The widest fraction a x100 step can carry without overflowing 64 bits
+// (57 + log2(100) = 63.6).
+constexpr uint64_t u32_chain_mask = (uint64_t(1) << 57) - 1;
+
+// digits2's pairs, for the copy that lives in static_data. Two entries of
+// padding so a four-byte read of the last pair stays inside the table.
+struct u32_pair_table {
+  uint16_t entries[102] = {};
+  constexpr u32_pair_table() {
+    for (int i = 0; i < 100; ++i) {
+      entries[i] = uint16_t(('0' + i / 10) | ('0' + i % 10) << 8);
+    }
+  }
+};
 
 // Splits x < 1e8 into (x / 10000) << 32 | (x % 10000). x < 1e8 is a caller
 // precondition the type cannot express: values reach ~1e8 (27 bits) so the
@@ -629,6 +696,12 @@ struct data {
 #endif  // ZMIJ_USE_NEON
 
   count_digits_tables cd_tables;
+  // Appended last so every offset above is untouched: the 32-bit chain's
+  // per-length alignment multipliers, here rather than in their own object
+  // so they load off the same pinned base as the count table instead of
+  // needing a second address.
+  u32_align_muls u32_align;
+  u32_pair_table u32_pairs;
 };
 alignas(64) constexpr data static_data;
 
@@ -1268,6 +1341,35 @@ ZMIJ_INLINE char* itoa_top8(char* out, uint32_t top, uint64_t len,
 }
 #endif  // ZMIJ_USE_AVX2
 
+// The 32-bit body as a scalar jeaiii chain (see ZMIJ_U32_JEAIII). One
+// multiply turns the value into the left-aligned field's leading pair, above
+// bit 57, and the fraction holding its other eight digits, below. Four x100
+// steps then lift each remaining pair in turn, and each goes straight to
+// memory at a constant offset.
+//
+// Every store moves four bytes rather than two, which keeps the table reads
+// clear of zero extension. The two extra characters are the next table
+// entry, and the following store covers them; the last store's are covered
+// by the buffer contract, which leaves everything above the digit count
+// unspecified. Writing stops at out + 12, inside the 16 the caller checked.
+ZMIJ_INLINE char* itoa_u32_chain(char* out, uint32_t value, uint64_t len,
+                                 const data& d) noexcept {
+  // Indexed off `d` rather than through a local pointer to the table: the
+  // table's offset then rides in the load's displacement, where a local
+  // costs gcc an address of its own and two instructions.
+  uint64_t p = uint64_t(value) * d.u32_align.entries[len];
+  copy_bytes(out, &d.u32_pairs.entries[p >> 57], 4);         // D1 D2
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 2, &d.u32_pairs.entries[p >> 57], 4);     // D3 D4
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 4, &d.u32_pairs.entries[p >> 57], 4);     // D5 D6
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 6, &d.u32_pairs.entries[p >> 57], 4);     // D7 D8
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 8, &d.u32_pairs.entries[p >> 57], 4);     // D9 D10
+  return out + len;
+}
+
 #if ZMIJ_USE_INT128
 ZMIJ_INLINE auto itoa_u128(char* out, uint128_t value) noexcept -> char*;
 #endif
@@ -1297,6 +1399,10 @@ ZMIJ_INLINE auto itoa(char* out, UInt value) noexcept -> char* {
     const auto* d = &static_data;
     ZMIJ_ASM(("" : "+r"(d)));  // Load constants from memory.
     if (sizeof(UInt) <= 4) {
+      if (ZMIJ_U32_JEAIII) {
+        return itoa_u32_chain(out, uint32_t(value),
+                              count_digits(uint32_t(value), *d), *d);
+      }
 #if ZMIJ_USE_SSE4_1 || ZMIJ_USE_NEON
       return itoa_body10(out, uint32_t(value),
                          count_digits(uint32_t(value), *d), *d);
