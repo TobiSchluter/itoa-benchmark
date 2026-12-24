@@ -58,7 +58,7 @@ endif()
 file(GLOB ITOA_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/*.cpp")
 # The zmij variant TUs are compiled separately, each pinned to its own
 # microarchitecture level (below), so keep them out of the -march=native target.
-list(FILTER ITOA_SOURCES EXCLUDE REGEX "/(zmij_(scalar|x64_v1|x64_v2|x64_v3|x64_v4|x64_native|neon|neon_shim|jeaiii))\\.cpp$")
+list(FILTER ITOA_SOURCES EXCLUDE REGEX "/(zmij_(scalar|x64_v1|x64_v2|x64_v3|x64_v4|x64_native|neon|neon_shim|jeaiii|chain64|chain64s|chain866|chain866x3|chain866x3w|chain866x3l|chain866x3p))\\.cpp$")
 
 add_executable(itoa ${ITOA_SOURCES})
 target_include_directories(itoa PRIVATE "${CMAKE_SOURCE_DIR}/src")
@@ -132,6 +132,15 @@ else()
     # The scalar jeaiii chain for the 32-bit body (see ZMIJ_U32_JEAIII).
     # Pinned to v2 so u32/i32 compare against zmij_x64_v2.
     add_zmij_variant(zmij_jeaiii          -march=x86-64-v2)
+
+    # The same plus the 64-bit body as two scalar chains (see ZMIJ_U64_CHAIN).
+    add_zmij_variant(zmij_chain64         -march=x86-64-v2)
+    add_zmij_variant(zmij_chain64s        -march=x86-64-v2)
+    add_zmij_variant(zmij_chain866        -march=x86-64-v2)
+    add_zmij_variant(zmij_chain866x3      -march=x86-64-v2)
+    add_zmij_variant(zmij_chain866x3w     -march=x86-64-v2)
+    add_zmij_variant(zmij_chain866x3l     -march=x86-64-v2)
+    add_zmij_variant(zmij_chain866x3p     -march=x86-64-v2)
 
     # zmij's NEON path, lowered to SSE by Intel's neon2sse header so it can be
     # benchmarked beside the x64 tiers. Off by default: it needs the header

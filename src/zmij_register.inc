@@ -23,11 +23,17 @@
 #define ZMIJ_CAT(a, b) ZMIJ_CAT_(a, b)
 #define ZMIJ_FN(base) ZMIJ_CAT(base, ZMIJ_CAT(_, ZMIJ_SUFFIX))
 
-void ZMIJ_FN(u32toa)(uint32_t v, char* b)   { *ZMIJ_NS::details_int::itoa(b, v) = '\0'; }
-void ZMIJ_FN(i32toa)(int32_t v, char* b)    { *ZMIJ_NS::details_int::itoa_signed(b, v) = '\0'; }
-void ZMIJ_FN(u64toa)(uint64_t v, char* b)   { *ZMIJ_NS::details_int::itoa(b, v) = '\0'; }
-void ZMIJ_FN(i64toa)(int64_t v, char* b)    { *ZMIJ_NS::details_int::itoa_signed(b, v) = '\0'; }
-void ZMIJ_FN(u128toa)(uint128_t v, char* b) { *ZMIJ_NS::details_int::itoa(b, (unsigned __int128)v) = '\0'; }
-void ZMIJ_FN(i128toa)(int128_t v, char* b)  { *ZMIJ_NS::details_int::itoa_signed(b, (__int128)v) = '\0'; }
+// flatten: clang's cost model stops inlining itoa<uint64_t> into the wrapper
+// once the body grows past ~325 (ZMIJ_U64_CHAIN's two chains hit 380), which
+// would charge that variant alone a call and a register shuffle. Forcing the
+// inlining here keeps every variant measured as the header-inline call it is
+// in real use; where the body was already inlined nothing changes.
+#define ZMIJ_FLAT __attribute__((flatten))
+ZMIJ_FLAT void ZMIJ_FN(u32toa)(uint32_t v, char* b)   { *ZMIJ_NS::details_int::itoa(b, v) = '\0'; }
+ZMIJ_FLAT void ZMIJ_FN(i32toa)(int32_t v, char* b)    { *ZMIJ_NS::details_int::itoa_signed(b, v) = '\0'; }
+ZMIJ_FLAT void ZMIJ_FN(u64toa)(uint64_t v, char* b)   { *ZMIJ_NS::details_int::itoa(b, v) = '\0'; }
+ZMIJ_FLAT void ZMIJ_FN(i64toa)(int64_t v, char* b)    { *ZMIJ_NS::details_int::itoa_signed(b, v) = '\0'; }
+ZMIJ_FLAT void ZMIJ_FN(u128toa)(uint128_t v, char* b) { *ZMIJ_NS::details_int::itoa(b, (unsigned __int128)v) = '\0'; }
+ZMIJ_FLAT void ZMIJ_FN(i128toa)(int128_t v, char* b)  { *ZMIJ_NS::details_int::itoa_signed(b, (__int128)v) = '\0'; }
 
 REGISTER_TEST128(ZMIJ_SUFFIX);

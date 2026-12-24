@@ -94,6 +94,31 @@ static_assert(!ZMIJ_USE_AVX2_U64_FP || ZMIJ_USE_AVX2);
 #  define ZMIJ_USE_U64_SPLIT12 0
 #endif
 
+// Gates the AVX-512 (x86-64-v4: F/DQ/BW/VL) u64 kernels: each 8-digit group
+// (< 1e8, exact in f64) is converted one digit per f64 lane in a ZMM
+// register -- an embedded-round-down FMA floors n / 10^k straight into the
+// 2^52 + '0' magic bias, valignq supplies the previous digit's quotient for
+// the x10 step, and vpmovqb narrows the 8 lanes to bytes. No base-10000
+// split, so the integer /1e4 multiply chain and the SSE 4x4 kernel go away.
+// The u64 split is 4 + 8 + 8: the head runs the same kernel on q16.
+#ifdef ZMIJ_USE_AVX512_BODY
+// Use the provided definition.
+static_assert(!ZMIJ_USE_AVX512_BODY || ZMIJ_USE_AVX2);
+#elif ZMIJ_USE_AVX2 && defined(__AVX512F__) && defined(__AVX512BW__) && \
+    defined(__AVX512VL__)
+#  define ZMIJ_USE_AVX512_BODY 1
+#else
+#  define ZMIJ_USE_AVX512_BODY 0
+#endif
+
+// With the AVX-512 kernels, split u64 as 12 + 8 instead of 4 + 8 + 8: the
+// 12-digit head (v / 1e8) rides the integer 16-digit kernel and only the
+// 8-digit tail goes through the f64 digit kernel. Two chains instead of
+// three, at the price of keeping the /1e4 multiply chain for the head.
+#ifndef ZMIJ_USE_AVX512_SPLIT12
+#  define ZMIJ_USE_AVX512_SPLIT12 0
+#endif
+
 // Replaces the 32-bit body with a scalar jeaiii fraction chain.
 //
 // The value is first left-aligned to the ten-digit field, which turns its
@@ -123,10 +148,33 @@ static_assert(!ZMIJ_USE_AVX2_U64_FP || ZMIJ_USE_AVX2);
 #  define ZMIJ_U32_JEAIII 0
 #endif
 
+// Extends the chain to the 64-bit body (see itoa_u64_chain): two ten-digit
+// chains, each started by a two-limb multiply straight from the value.
+#ifndef ZMIJ_U64_CHAIN
+#  define ZMIJ_U64_CHAIN 0
+#endif
+// With ZMIJ_U64_CHAIN == 4, store the low block's last triple as 4 bytes
+// (needs a 22-byte buffer) instead of 2 + 1 (stays within 20).
+#ifndef ZMIJ_U64_CHAIN_TAIL4
+#  define ZMIJ_U64_CHAIN_TAIL4 0
+#endif
+// With ZMIJ_U64_CHAIN == 4, step the chains by x125 (three leas, off port 1)
+// with the fixed point sliding down 3 bits per step, instead of x1000 by imul
+// (1); or only the aligned block's final pair step as x25, two leas (2).
+#ifndef ZMIJ_U64_CHAIN_LEA
+#  define ZMIJ_U64_CHAIN_LEA 0
+#endif
+
 #ifdef __x86_64__
 #  define ZMIJ_X86_64 1
 #else
 #  define ZMIJ_X86_64 0
+#endif
+
+#ifdef __clang__
+#  define ZMIJ_CLANG 1
+#else
+#  define ZMIJ_CLANG 0
 #endif
 
 #ifdef _MSC_VER
@@ -303,6 +351,21 @@ constexpr auto umul128_hi64(uint64_t x, uint64_t y) noexcept -> uint64_t {
   return uint64_t(umul128(x, y) >> 64);
 }
 
+// Returns true_value if condition != 0, else false_value, without branching
+// (from zmij.cc). gcc turns a ?: that guards a multiply into a branch, which
+// mispredicts on mixed digit counts; the asm pins it to a cmov.
+ZMIJ_INLINE auto select(uint64_t condition, int64_t true_value,
+                        int64_t false_value) noexcept -> int64_t {
+  // Clang can figure it out on its own.
+  if (!ZMIJ_X86_64 || ZMIJ_CLANG) return condition ? true_value : false_value;
+  ZMIJ_ASM(
+      volatile("test %2, %2\n\t"
+               "cmovne %1, %0\n\t" :  //
+               "+r"(false_value) : "r"(true_value),
+               "r"(condition) : "cc"));
+  return false_value;
+}
+
 inline auto count_trailing_nonzeros(uint64_t x) noexcept -> int {
   // We count the number of bytes until there are only zeros left.
   // The code is equivalent to
@@ -376,6 +439,138 @@ struct u32_align_muls {
 // (57 + log2(100) = 63.6).
 constexpr uint64_t u32_chain_mask = (uint64_t(1) << 57) - 1;
 
+// Start multipliers for the 64-bit chain, per digit count 1..20. Both
+// halves start from a two-limb fixed-point reciprocal of the value itself,
+// so neither the split nor the alignment is a separate step:
+//
+//   high: value * 2^57 * 10^(2 - len), the u32 multiplier at 121 bits --
+//         D1D2 above bit 57, the other eighteen digits as the fraction;
+//   low:  frac(value / 10^(len - 10)) * 2^57 -- the low ten digits as a
+//         fraction, zero for len <= 10.
+//
+// One 64-bit limb is not enough for either. The low half needs ten exact
+// fraction digits of a 20-digit value, a ~97-bit reciprocal (k = 1 already
+// fails with 64), and a ten-digit start from a plain imul is off above
+// 5.97e9 whichever way it is cut. Each start is
+// value * m1 + mulhi(value, m0) with m = m1 * 2^64 + m0; the first term's
+// 128-bit product has a zero low half, so the sum needs no carry.
+//
+// The high start's fraction holds eighteen digits where 2^57 resolves
+// seventeen, so its pairs cannot be read off as they are -- a value like
+// 1000000000|9999999999 sits 1e-18 below a pair boundary. The caller first
+// subtracts the low fraction / 1e8 (mulhi by inv1e8), leaving a multiple of
+// 1e-8 plus a small positive error, exactly the u32 chain's situation.
+//
+// The biases in m0 make each start's error one-sided (mulhi truncates):
+// value * bias / 2^64 lands in [3, 30) for the high start, covering the
+// truncation of the start and of the correction, and in [1, 10) for the
+// low one; the chains tolerate 2^57 * 1e-8 and 2^57 * 1e-10.
+struct u64_chain_muls {
+  struct limbs {
+    uint64_t hi, lo;
+  };
+  // ceil(2^121 / den) for den < 2^60, by bitwise long division.
+  static constexpr auto ceil_pow2_div(uint64_t den) -> limbs {
+    uint64_t hi = 0, lo = 0, r = 1;
+    for (int i = 0; i < 121; ++i) {
+      r <<= 1;
+      uint64_t bit = r >= den;
+      r -= bit ? den : 0;
+      hi = (hi << 1) | (lo >> 63);
+      lo = (lo << 1) | bit;
+    }
+    if (r != 0 && ++lo == 0) ++hi;
+    return {hi, lo};
+  }
+  // ceil(2^64 / den) for den not a power of two.
+  static constexpr auto ceil_2p64_div(uint64_t den) -> uint64_t {
+    return ~uint64_t(0) / den + 1;
+  }
+  static constexpr auto add(limbs m, uint64_t b) -> limbs {
+    m.lo += b;
+    if (m.lo < b) ++m.hi;
+    return m;
+  }
+
+  uint64_t entries[21][4] = {};       // {h1, h0, l1, l0} per length
+  uint64_t inv1e8 = 184467440738ull;  // ceil(2^64 / 1e8)
+  // ZMIJ_U64_CHAIN == 2 (itoa_u64_split_chain): the u32 per-length
+  // multiplier for whichever part rides the aligned chain -- the whole value
+  // at len <= 9, the high part v / 1e10 at len >= 11 -- and 0 at len == 10,
+  // where the value goes through the fixed-field chain instead.
+  uint64_t split_align[21] = {};
+  // ceil(2^97 / 1e10): v / 1e10 = mulhi(v, .) >> 33, exact over 2^64.
+  // 1e10 for the multiply-back. ceil(2^90 / 1e8): the ten-digit fixed
+  // field's start, (L * .) >> 33, error under 1.2 units.
+  uint64_t split_consts[3] = {15845632502852867519ull, 10000000000ull,
+                              12379400392853802749ull};
+  // ZMIJ_U64_CHAIN == 3 (itoa_u64_blocks): the aligned chain's multiplier
+  // per length -- the u32 multiplier for the 8-digit top block (an integer)
+  // at len >= 13, 10^(6 - digits) for the middle or low block's fraction
+  // times 100 otherwise -- and ceil(2^83 / 1e6), whose 128-bit product with
+  // a value of up to 20 digits has the exact quotient by 1e6 above bit 83
+  // and the remainder as a fraction below (slip 0.35, allowed 0.52).
+  //
+  // Per-block factor tables, so that each block's start multiply takes its
+  // own per-length factor and nothing follows the select, were measured
+  // slower both ways (selecting the destination, or scaling the three
+  // candidates before the select): the fixed fields' starts then wait on a
+  // table load behind count_digits instead of an immediate x100, which is
+  // ~8 cycles later on the path to the last digit, and gcc lost 5-10%
+  // throughput.
+  uint64_t blk_align[21] = {};
+  // ZMIJ_U64_CHAIN == 4 (itoa_u64_blocks3): the same, at a 54-bit fixed
+  // point so the steps can be x1000 (1000 * 2^54 < 2^64): 10^(6 - digits)
+  // for a lower block's fraction times 1000, the top block's multiplier with
+  // its leading TRIPLE above bit 54.
+  uint64_t blk3_align[21] = {};
+  uint64_t blk_m6 = 9671406556917033398ull;
+  // ceil(2^103 / 1e12): v / 1e12 exact above bit 103 (slip 0.026, allowed
+  // 0.55) and the twelve low digits as the fraction below; the middle
+  // block's pairs read off that fraction, the low block's digits beneath
+  // them are real digits, so no boundary is closer than 1e-12.
+  uint64_t blk_m12 = 10141204801825835212ull;
+  constexpr u64_chain_muls() {
+    uint64_t pow10[20] = {1};
+    for (int i = 1; i < 20; ++i) pow10[i] = pow10[i - 1] * 10;
+    for (int len = 1; len <= 20; ++len) {
+      limbs h = len <= 2 ? limbs{(uint64_t(1) << 57) * pow10[2 - len], 0}
+                         : add(ceil_pow2_div(pow10[len - 2]),
+                               3 * ceil_2p64_div(pow10[len - 1]));
+      limbs l = len <= 10 ? limbs{0, 0}
+                          : add(ceil_pow2_div(pow10[len - 10]),
+                                ceil_2p64_div(pow10[len - 1]));
+      entries[len][0] = h.hi;
+      entries[len][1] = h.lo;
+      entries[len][2] = l.hi;
+      entries[len][3] = l.lo;
+      int k = len <= 9 ? len : len - 10;  // 0 at len == 10
+      if (k != 0) {
+        split_align[len] = k <= 2 ? (uint64_t(1) << 57) * pow10[2 - k]
+                                  : ((uint64_t(1) << 57) + pow10[k - 2] - 1) /
+                                        pow10[k - 2];
+      }
+      // The fractions arrive already multiplied by 100 (the fixed fields'
+      // first step), so the lower blocks' factors are 10^(6 - digits).
+      if (len <= 6) {
+        blk_align[len] = pow10[6 - len];
+        blk3_align[len] = pow10[6 - len];
+      } else if (len <= 12) {
+        blk_align[len] = pow10[12 - len];
+        blk3_align[len] = pow10[12 - len];
+      } else {
+        int j = len - 12;
+        blk_align[len] = j <= 2 ? (uint64_t(1) << 57) * pow10[2 - j]
+                                : ((uint64_t(1) << 57) + pow10[j - 2] - 1) /
+                                      pow10[j - 2];
+        blk3_align[len] = j <= 3 ? (uint64_t(1) << 54) * pow10[3 - j]
+                                 : ((uint64_t(1) << 54) + pow10[j - 3] - 1) /
+                                       pow10[j - 3];
+      }
+    }
+  }
+};
+
 // digits2's pairs, for the copy that lives in static_data. Two entries of
 // padding so a four-byte read of the last pair stays inside the table.
 struct u32_pair_table {
@@ -386,6 +581,21 @@ struct u32_pair_table {
     }
   }
 };
+
+// Digit triples for the x1000 chain (ZMIJ_U64_CHAIN == 4): three characters
+// and a pad byte per entry, so a triple moves as one 4-byte store whose pad
+// the next store overwrites. 4 KB. One entry of padding for the last
+// over-read.
+struct u64_triple_table {
+  uint32_t entries[1001] = {};
+  constexpr u64_triple_table() {
+    for (int i = 0; i < 1000; ++i) {
+      entries[i] = uint32_t('0' + i / 100) | uint32_t('0' + i / 10 % 10) << 8 |
+                   uint32_t('0' + i % 10) << 16;
+    }
+  }
+};
+constexpr uint64_t u64_chain3_mask = (uint64_t(1) << 54) - 1;
 
 // Splits x < 1e8 into (x / 10000) << 32 | (x % 10000). x < 1e8 is a caller
 // precondition the type cannot express: values reach ~1e8 (27 bits) so the
@@ -651,16 +861,47 @@ struct data {
   alignas(16) float peel4_bias[4] = {8388608.0f + '0', 8388608.0f + '0',
                                      8388608.0f + '0', 8388608.0f + '0'};
   alignas(16) float ten_ps[4] = {10.0f, 10.0f, 10.0f, 10.0f};
+#    endif  // ZMIJ_USE_AVX2_U64_FP
+#    if ZMIJ_USE_AVX2_U64_FP || ZMIJ_USE_AVX512_BODY
   // Sliding gather for the to_ascii4_dig_ps digits (ASCII in the low byte of
   // each 32-bit lane, MSD first): loading 16 bytes at offset lz both packs
   // the four digits and drops lz leading ones in the same pshufb. lz <= 4,
-  // so the 16-byte read at offset 4 stays inside the 32 bytes.
+  // so the 16-byte read at offset 4 stays inside the 32 bytes. Shared with
+  // to_ascii4_512, whose lanes have the same layout.
   alignas(32) unsigned char peel4_pack[32] = {
       0,    4,    8,    12,   0x80, 0x80, 0x80, 0x80,
       0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
       0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
       0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80};
-#    endif  // ZMIJ_USE_AVX2_U64_FP
+#    endif  // ZMIJ_USE_AVX2_U64_FP || ZMIJ_USE_AVX512_BODY
+#    if ZMIJ_USE_AVX512_BODY
+  // to_ascii8_pd: 10^-(7 - j) * (1 + 2^-40) for lane j, floor(n / 10^k) for
+  // n < 1e8 via a round-down FMA. The tiny upward bias keeps the product
+  // above the exact quotient, so the floor never lands one below at integer
+  // quotients; it stays under 1e8 * 2^-40 < 1e-4, so it never carries into
+  // the next integer either.
+#define ZMIJ_R(k) (k * (1.0 + 0x1p-40))
+  alignas(64) double recip8[8] = {ZMIJ_R(1e-7), ZMIJ_R(1e-6), ZMIJ_R(1e-5),
+                                  ZMIJ_R(1e-4), ZMIJ_R(1e-3), ZMIJ_R(1e-2),
+                                  ZMIJ_R(1e-1), ZMIJ_R(1e0)};
+#undef ZMIJ_R
+  // Per-lane x10 multiplier for the digit step: the previous digit's
+  // quotient comes from the lane below by valignq; lane 0 (the top digit)
+  // has none, so it multiplies by 0 -- digit = q there.
+  alignas(64) double ten8[8] = {0.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0};
+  // Reciprocals for the two u64 group divides, v / 1e16 (>> 51 of the high
+  // half) and v / 1e8 (>> 26). Kept in the table so they load as disp(base)
+  // off the shared data pointer instead of two 10-byte movabs into GPRs,
+  // like the NEON u64toa_consts and the u128 divmod constants.
+  uint64_t u64_div_consts[2] = {0x39a5652fb1137857ull, 0xabcc77118461cefdull};
+  // Sliding trim for the body's 16 MSD-first digit bytes: the window at
+  // offset lz drops the lz leading zeros and zero-fills the tail.
+  alignas(32) unsigned char trim16[32] = {
+      0,    1,    2,    3,    4,    5,    6,    7,
+      8,    9,    10,   11,   12,   13,   14,   15,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+      0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80};
+#    endif  // ZMIJ_USE_AVX512_BODY
   alignas(16) float top8_recip[4] = {1e0f, 1e-2f, 1e-4f, 1e-6f};  // itoa_top8
   alignas(16) float hundred_ps[4] = {100.0f, 100.0f, 100.0f, 100.0f};
 #  endif  // ZMIJ_USE_AVX2
@@ -702,6 +943,8 @@ struct data {
   // needing a second address.
   u32_align_muls u32_align;
   u32_pair_table u32_pairs;
+  u64_chain_muls u64_chain;
+  u64_triple_table u64_triples;
 };
 alignas(64) constexpr data static_data;
 
@@ -818,6 +1061,41 @@ ZMIJ_INLINE auto to_ascii4_ps(uint32_t n, uint64_t len,
   return _mm_shuffle_epi8(dig, pack);
 }
 #  endif  // ZMIJ_USE_AVX2_U64_FP
+
+#  if ZMIJ_USE_AVX512_BODY
+// Converts n < 1e8 to its eight ASCII digits, MSD first in the low 8 bytes
+// (zero above). One digit per f64 lane: lane j holds
+// q = floor(n / 10^(7-j)) + 2^52 + '0' from one round-down FMA -- with the
+// sum above 2^52 the f64 ulp is 1, so rounding toward -inf *is* the floor,
+// and the '0' rides in the bias. digit = q - 10 * (q_prev - bias), q_prev
+// the lane below (valignq, zero-filled at lane 0 whose multiplier is 0), is
+// exact; the bias has to come off q_prev first (d - 9 * 2^52 would need 56
+// mantissa bits). vpmovqb keeps the low byte of each lane -- the ASCII code.
+ZMIJ_INLINE auto to_ascii8_pd(uint32_t n, const data& d) noexcept -> __m128i {
+  const __m512d recip = _mm512_load_pd(d.recip8);
+  const __m512d ten = _mm512_load_pd(d.ten8);
+  const __m512d bias = _mm512_set1_pd(4503599627370496.0 + '0');
+  __m512d nf = _mm512_cvtepi64_pd(_mm512_set1_epi64(n));
+  __m512d q = _mm512_fmadd_round_pd(nf, recip, bias,
+                                    _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+  __m512d q1 = _mm512_castsi512_pd(_mm512_alignr_epi64(
+      _mm512_castpd_si512(q), _mm512_setzero_si512(), 7));
+  __m512d dig = _mm512_fnmadd_pd(ten, _mm512_sub_pd(q1, bias), q);
+  return _mm512_cvtepi64_epi8(_mm512_castpd_si512(dig));
+}
+
+// Writes the 16 ASCII digits of hi * 1e8 + lo (hi, lo < 1e8) at out, left-
+// aligned by dropping lz leading zeros; the 16 - lz digits are followed by
+// junk digits up to out + 16 (the caller's buffer contract permits it). The
+// two 8-digit chains are independent; one sliding pshufb trims the pair.
+ZMIJ_INLINE void itoa_body16_pd(char* out, uint32_t hi, uint32_t lo,
+                                uint64_t lz, const data& d) noexcept {
+  __m128i digits = _mm_unpacklo_epi64(to_ascii8_pd(hi, d), to_ascii8_pd(lo, d));
+  __m128i trim = _mm_loadu_si128(m128ptr(d.trim16 + lz));
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(out),
+                   _mm_shuffle_epi8(digits, trim));
+}
+#  endif  // ZMIJ_USE_AVX512_BODY
 
 #endif  // ZMIJ_USE_SSE
 
@@ -1370,6 +1648,225 @@ ZMIJ_INLINE char* itoa_u32_chain(char* out, uint32_t value, uint64_t len,
   return out + len;
 }
 
+
+// The 64-bit body as two ten-digit chains (see ZMIJ_U64_CHAIN and
+// u64_chain_muls). The start multiplies left-align the value to a
+// twenty-digit field and split it at the middle, so both chains write at
+// fixed offsets -- the high ten digits at out, the low ten at out + 10 --
+// with the field's trailing zeros past the returned pointer. Short values
+// need no special placement: their low half is zero.
+ZMIJ_INLINE char* itoa_u64_chain(char* out, uint64_t value, uint64_t len,
+                                 const data& d) noexcept {
+  // Low ten digits as a 57-bit fraction, then the high start with that
+  // fraction's share (its digits / 1e8) taken back out.
+  uint64_t f = (value * d.u64_chain.entries[len][2] +
+                umul128_hi64(value, d.u64_chain.entries[len][3])) &
+               u32_chain_mask;
+  uint64_t p = value * d.u64_chain.entries[len][0] +
+               umul128_hi64(value, d.u64_chain.entries[len][1]) -
+               umul128_hi64(f, d.u64_chain.inv1e8);
+  uint64_t q = f * 100;
+  copy_bytes(out, &d.u32_pairs.entries[p >> 57], 4);         // D1 D2
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 2, &d.u32_pairs.entries[p >> 57], 4);     // D3 D4
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 4, &d.u32_pairs.entries[p >> 57], 4);     // D5 D6
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 6, &d.u32_pairs.entries[p >> 57], 4);     // D7 D8
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 8, &d.u32_pairs.entries[p >> 57], 4);     // D9 D10
+  copy_bytes(out + 10, &d.u32_pairs.entries[q >> 57], 4);    // D11 D12
+  q = (q & u32_chain_mask) * 100;
+  copy_bytes(out + 12, &d.u32_pairs.entries[q >> 57], 4);    // D13 D14
+  q = (q & u32_chain_mask) * 100;
+  copy_bytes(out + 14, &d.u32_pairs.entries[q >> 57], 4);    // D15 D16
+  q = (q & u32_chain_mask) * 100;
+  copy_bytes(out + 16, &d.u32_pairs.entries[q >> 57], 4);    // D17 D18
+  q = (q & u32_chain_mask) * 100;
+  // Two bytes: the buffer contract ends at 20.
+  copy_bytes(out + 18, &d.u32_pairs.entries[q >> 57], 2);    // D19 D20
+  return out + len;
+}
+
+// The 64-bit body as split-then-align (ZMIJ_U64_CHAIN == 2): v is split at
+// 1e10 first, then the high part runs the u32 aligned chain (it is under
+// 1.85e9, so the plain-imul start is exact) and the low part runs a
+// fixed ten-digit field whose start is one wide multiply. The high field's
+// trailing zeros are overwritten by the low field, stored second at
+// out + len - 10. Values under 1e10 have an empty high part: at len <= 9
+// the whole value takes the aligned chain and the low field goes to junk
+// space at out + 10; at len == 10 the whole value is the fixed field itself
+// (the aligned start is not exact there) and the high chain's zeros go to
+// out + 8, under the low field's later stores.
+ZMIJ_INLINE char* itoa_u64_split_chain(char* out, uint64_t value,
+                                       uint64_t len, const data& d) noexcept {
+  uint64_t high = umul128_hi64(value, d.u64_chain.split_consts[0]) >> 33;
+  uint64_t low = value - high * d.u64_chain.split_consts[1];
+  // Selects as masks: gcc turns the ?: forms into branches (it would rather
+  // skip the multiply than if-convert it), which mispredict on mixed lengths.
+  uint64_t big_mask = 0 - uint64_t(len > 10);
+  uint64_t hv = value ^ ((value ^ high) & big_mask);  // len > 10 ? high : value
+  uint64_t p = hv * d.u64_chain.split_align[len];
+  uint64_t q = uint64_t(umul128(low, d.u64_chain.split_consts[2]) >> 33) + 1;
+  uint64_t t = len - 10;  // wraps for len < 10
+  uint64_t short_mask = uint64_t(int64_t(t) >> 63);
+  char* ho = out + (uint64_t(len == 10) << 3);
+  char* lo = out + (t ^ ((t ^ 10) & short_mask));  // len >= 10 ? len - 10 : 10
+  copy_bytes(ho, &d.u32_pairs.entries[p >> 57], 4);
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(ho + 2, &d.u32_pairs.entries[p >> 57], 4);
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(ho + 4, &d.u32_pairs.entries[p >> 57], 4);
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(ho + 6, &d.u32_pairs.entries[p >> 57], 4);
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(ho + 8, &d.u32_pairs.entries[p >> 57], 4);
+  copy_bytes(lo, &d.u32_pairs.entries[q >> 57], 4);
+  q = (q & u32_chain_mask) * 100;
+  copy_bytes(lo + 2, &d.u32_pairs.entries[q >> 57], 4);
+  q = (q & u32_chain_mask) * 100;
+  copy_bytes(lo + 4, &d.u32_pairs.entries[q >> 57], 4);
+  q = (q & u32_chain_mask) * 100;
+  copy_bytes(lo + 6, &d.u32_pairs.entries[q >> 57], 4);
+  q = (q & u32_chain_mask) * 100;
+  copy_bytes(lo + 8, &d.u32_pairs.entries[q >> 57], 2);  // ends at out + len
+  return out + len;
+}
+
+// The 64-bit body as three blocks of 8 + 6 + 6 digits (ZMIJ_U64_CHAIN == 3).
+// Two folded splits, both straight from v and no multiply-back: v * m12 has
+// v / 1e12 exact above bit 103 and the twelve low digits as the fraction
+// below it, which the middle block reads its three pairs from; v * m6 has
+// v % 1e6 as the fraction below bit 83 for the low block. The block
+// holding the leading digit runs the aligned chain (4 pairs): the top block
+// as an integer times the u32 multiplier, a lower block as its fraction
+// times 10^(8 - digits). The other two are fixed 6-digit fields (3 pairs
+// each), stored after the aligned field over its trailing zeros; a fixed
+// field whose digits are all in the aligned block goes to junk space past
+// the digits. The +1 on each fraction covers the shift's truncation.
+ZMIJ_INLINE char* itoa_u64_blocks(char* out, uint64_t value, uint64_t len,
+                                  const data& d) noexcept {
+  uint128_t p1 = umul128(value, d.u64_chain.blk_m6);
+  // The two fractions are the remainders scaled to 2^57: (v % 1e6) / 1e6
+  // and (v % 1e12) / 1e12, not the integers.
+  uint64_t fc = (uint64_t(p1 >> 26) + 1) & u32_chain_mask;
+  uint128_t p2 = umul128(value, d.u64_chain.blk_m12);
+  uint64_t top = uint64_t(p2 >> 103);  // v / 1e12, exact
+  uint64_t fb = (uint64_t(p2 >> 46) + 1) & u32_chain_mask;
+  // The fixed fields' first x100 comes before the select, so the aligned
+  // block reuses it and fb / fc die here: fewer values in flight, at three
+  // cycles more on the path to the aligned block's first pair.
+  uint64_t pb = fb * 100;
+  uint64_t pc = fc * 100;
+  // Masks rather than ?: (gcc branches on those) or the asm select (its
+  // condition costs a setcc + test on gcc): both compilers lower these to
+  // cmovs, and gcc then needs no materialized condition at all.
+  uint64_t mid_mask = 0 - uint64_t(len > 6);
+  uint64_t top_mask = 0 - uint64_t(len > 12);
+  uint64_t hv = pc ^ ((pc ^ pb) & mid_mask);
+  hv ^= (hv ^ top) & top_mask;
+  uint64_t p = hv * d.u64_chain.blk_align[len];
+  // A fixed field whose digits are all in the aligned block is junk and goes
+  // right after the digits, at out + len: its 8 (or 6) bytes then end at
+  // out + len + 8 <= out + 20 exactly when the block is empty (len <= 12,
+  // resp. <= 6), so it fits by construction and cannot touch a digit. The
+  // sign mask subtracts the block offset only when the field is real.
+  char* bo = out + len - (12 & uint64_t(int64_t(12 - len) >> 63));
+  char* co = out + len - (6 & uint64_t(int64_t(6 - len) >> 63));
+  copy_bytes(out, &d.u32_pairs.entries[p >> 57], 4);
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 2, &d.u32_pairs.entries[p >> 57], 4);
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 4, &d.u32_pairs.entries[p >> 57], 4);
+  p = (p & u32_chain_mask) * 100;
+  copy_bytes(out + 6, &d.u32_pairs.entries[p >> 57], 4);
+  copy_bytes(bo, &d.u32_pairs.entries[pb >> 57], 4);
+  pb = (pb & u32_chain_mask) * 100;
+  copy_bytes(bo + 2, &d.u32_pairs.entries[pb >> 57], 4);
+  pb = (pb & u32_chain_mask) * 100;
+  copy_bytes(bo + 4, &d.u32_pairs.entries[pb >> 57], 4);
+  copy_bytes(co, &d.u32_pairs.entries[pc >> 57], 4);
+  pc = (pc & u32_chain_mask) * 100;
+  copy_bytes(co + 2, &d.u32_pairs.entries[pc >> 57], 4);
+  pc = (pc & u32_chain_mask) * 100;
+  copy_bytes(co + 4, &d.u32_pairs.entries[pc >> 57], 2);  // ends at out + len
+  return out + len;
+}
+
+// itoa_u64_blocks with the chains stepping by x1000 (ZMIJ_U64_CHAIN == 4):
+// the aligned block as 3 + 3 + 2, each 6-digit field as 3 + 3, at a 54-bit
+// fixed point. 7 chain multiplies instead of 10, 7 table reads and stores
+// instead of 10, one level less on every chain; a 4 KB triple table.
+// x5 as one lea; the barriers keep the compiler from refolding a x5 chain
+// into an imul, which is the point of ZMIJ_U64_CHAIN_LEA.
+ZMIJ_INLINE auto times5(uint64_t x) noexcept -> uint64_t {
+  x += x << 2;
+  ZMIJ_ASM(("" : "+r"(x)));
+  return x;
+}
+
+ZMIJ_INLINE char* itoa_u64_blocks3(char* out, uint64_t value, uint64_t len,
+                                   const data& d) noexcept {
+  uint128_t p1 = umul128(value, d.u64_chain.blk_m6);
+  uint64_t fc = (uint64_t(p1 >> 29) + 1) & u64_chain3_mask;  // (v % 1e6) / 1e6
+  uint128_t p2 = umul128(value, d.u64_chain.blk_m12);
+  uint64_t top = uint64_t(p2 >> 103);  // v / 1e12, exact
+  uint64_t fb = (uint64_t(p2 >> 49) + 1) & u64_chain3_mask;  // (v % 1e12) / 1e12
+  uint64_t pb = fb * 1000;
+  uint64_t pc = fc * 1000;
+  // Selection and placement as in itoa_u64_blocks: masks and sign masks.
+  uint64_t mid_mask = 0 - uint64_t(len > 6);
+  uint64_t top_mask = 0 - uint64_t(len > 12);
+  uint64_t hv = pc ^ ((pc ^ pb) & mid_mask);
+  hv ^= (hv ^ top) & top_mask;
+  uint64_t p = hv * d.u64_chain.blk3_align[len];
+  char* bo = out + len - (12 & uint64_t(int64_t(12 - len) >> 63));
+  char* co = out + len - (6 & uint64_t(int64_t(6 - len) >> 63));
+  copy_bytes(out, &d.u64_triples.entries[p >> 54], 4);
+  if (ZMIJ_U64_CHAIN_LEA == 2) {
+    p = (p & u64_chain3_mask) * 1000;
+    copy_bytes(out + 3, &d.u64_triples.entries[p >> 54], 4);
+    p = times5(times5(p & u64_chain3_mask));  // x25: the pair lands at bit 52
+    copy_bytes(out + 6, &d.u32_pairs.entries[p >> 52], 4);
+    copy_bytes(bo, &d.u64_triples.entries[pb >> 54], 4);
+    pb = (pb & u64_chain3_mask) * 1000;
+    copy_bytes(bo + 3, &d.u64_triples.entries[pb >> 54], 4);
+    copy_bytes(co, &d.u64_triples.entries[pc >> 54], 4);
+    pc = (pc & u64_chain3_mask) * 1000;
+  } else if (ZMIJ_U64_CHAIN_LEA) {
+    // 1000 = 125 * 8 and 100 = 25 * 4: multiply by the odd part only and
+    // let the fixed point slide -- the next triple sits at bit 51, the pair
+    // after it at bit 49 -- so each step is and, three (two) leas, shr.
+    constexpr uint64_t mask51 = (uint64_t(1) << 51) - 1;
+    p = times5(times5(times5(p & u64_chain3_mask)));
+    copy_bytes(out + 3, &d.u64_triples.entries[p >> 51], 4);
+    p = times5(times5(p & mask51));
+    copy_bytes(out + 6, &d.u32_pairs.entries[p >> 49], 4);
+    copy_bytes(bo, &d.u64_triples.entries[pb >> 54], 4);
+    pb = times5(times5(times5(pb & u64_chain3_mask)));
+    copy_bytes(bo + 3, &d.u64_triples.entries[pb >> 51], 4);
+    copy_bytes(co, &d.u64_triples.entries[pc >> 54], 4);
+    pc = times5(times5(times5(pc & u64_chain3_mask))) << 3;  // back to bit 54
+  } else {
+    p = (p & u64_chain3_mask) * 1000;
+    copy_bytes(out + 3, &d.u64_triples.entries[p >> 54], 4);
+    p = (p & u64_chain3_mask) * 100;
+    copy_bytes(out + 6, &d.u32_pairs.entries[p >> 54], 4);
+    copy_bytes(bo, &d.u64_triples.entries[pb >> 54], 4);
+    pb = (pb & u64_chain3_mask) * 1000;
+    copy_bytes(bo + 3, &d.u64_triples.entries[pb >> 54], 4);
+    copy_bytes(co, &d.u64_triples.entries[pc >> 54], 4);
+    pc = (pc & u64_chain3_mask) * 1000;
+  }
+  if (ZMIJ_U64_CHAIN_TAIL4) {
+    copy_bytes(co + 3, &d.u64_triples.entries[pc >> 54], 4);  // to out + len + 1
+  } else {
+    // 3 bytes (a word and a byte store): 4 would reach out + 21 at len == 20.
+    copy_bytes(co + 3, &d.u64_triples.entries[pc >> 54], 3);
+  }
+  return out + len;
+}
+
 #if ZMIJ_USE_INT128
 ZMIJ_INLINE auto itoa_u128(char* out, uint128_t value) noexcept -> char*;
 #endif
@@ -1422,7 +1919,51 @@ ZMIJ_INLINE auto itoa(char* out, UInt value) noexcept -> char* {
       return out + len;
 #endif
     } else {
-#if ZMIJ_USE_SSE4_1 && (ZMIJ_USE_AVX2_U64_FP || ZMIJ_USE_U64_SPLIT12)
+      if (ZMIJ_U64_CHAIN == 4) {
+        return itoa_u64_blocks3(out, v, count_digits(v, *d), *d);
+      }
+      if (ZMIJ_U64_CHAIN == 3) {
+        return itoa_u64_blocks(out, v, count_digits(v, *d), *d);
+      }
+      if (ZMIJ_U64_CHAIN == 2) {
+        return itoa_u64_split_chain(out, v, count_digits(v, *d), *d);
+      }
+      if (ZMIJ_U64_CHAIN) {
+        return itoa_u64_chain(out, v, count_digits(v, *d), *d);
+      }
+#if ZMIJ_USE_AVX512_BODY && ZMIJ_USE_AVX512_SPLIT12
+      // 12 + 8 split: hi12 = v / 1e8 through the integer 16-digit kernel
+      // (see the SSE4.1 12 + 8 form below for the unclamped 24 - c offset),
+      // lo8 = v % 1e8 through the f64 digit kernel, trimmed by the trim16
+      // window at 8 - min(c, 8) and stored as 8 bytes at out + klen.
+      uint32_t q16 = uint32_t(umul128_hi64(v, d->u64_div_consts[0]) >> 51);
+      uint64_t q8 = umul128_hi64(v, d->u64_div_consts[1]) >> 26;
+      uint64_t c = count_digits(v, *d);
+      uint64_t klen = c > 8 ? c - 8 : 0;
+      uint32_t hi = uint32_t(q8 - q16 * 100'000'000ull);
+      uint32_t lo8 = uint32_t(v - q8 * 100'000'000ull);
+      itoa_body_lanes(out, q16, hi, 24 - c, *d);
+      __m128i trim = _mm_loadu_si128(m128ptr(d->trim16 + (8 - c + klen)));
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(out + klen),
+                       _mm_shuffle_epi8(to_ascii8_pd(lo8, *d), trim));
+      return out + c;
+#elif ZMIJ_USE_AVX512_BODY
+      // 4 + 8 + 8 split, every group through the f64 digit kernel. The head
+      // is q16's low four digits: the trim window at 8 - hlen picks them out
+      // of its 8-byte result (all zeros for hlen == 0), and the body's
+      // 16-byte store overwrites its garbage bytes above hlen.
+      uint32_t q16 = uint32_t(umul128_hi64(v, d->u64_div_consts[0]) >> 51);
+      uint64_t q8 = umul128_hi64(v, d->u64_div_consts[1]) >> 26;
+      uint64_t c = count_digits(v, *d);
+      uint64_t hlen = c < 16 ? 0 : c - 16;
+      __m128i head = _mm_shuffle_epi8(
+          to_ascii8_pd(q16, *d), _mm_loadu_si128(m128ptr(d->trim16 + 8 - hlen)));
+      _mm_storeu_si32(out, head);
+      uint32_t hi = uint32_t(q8 - q16 * 100'000'000ull);
+      uint32_t lo = uint32_t(v - q8 * 100'000'000ull);
+      itoa_body16_pd(out + hlen, hi, lo, c < 16 ? 16 - c : 0, *d);
+      return out + c;
+#elif ZMIJ_USE_SSE4_1 && (ZMIJ_USE_AVX2_U64_FP || ZMIJ_USE_U64_SPLIT12)
       // Both SSE4.1 forms split v with the same pair of independent
       // reciprocal multiplies -- q16 = v / 1e16 and q8 = v / 1e8, where
       // (v / 1e8) / 1e8 == q16 -- so neither divide nests on the other or on
