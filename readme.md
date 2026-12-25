@@ -55,15 +55,18 @@ We will describe some of the new features of this benchmark and why previous
 versions of `itoa-benchmark` proved inadequate in the following.  For each
 benchmark that we introduce we show a representative sample plot that illustrates
 the results.  These are busy plots as we included the full set of algorithms
-included in `itoa-benchmark` together with our new ones.  Ours are easy to find
-though, as in most cases the cluster near the faster end of the time axis.
+included in `itoa-benchmark` together with our new ones and `triplet`, a recent
+algorithm from [format-benchmark](https://github.com/fmtlib/format-benchmark/pull/36)
+that writes three digits per table lookup.  Ours are easy to find though, as
+in most cases the cluster near the faster end of the time axis.
 
 We always show the scalar implementation, `zmij_scalar`, and depending on the
 system used for each benchmark either `zmij_neon` (test run on an M5 MacBook Pro,
 using clang) or the various amd64 microarchitecture levels `zmij_v1` (SSE2),
 `zmij_v2` (SSE4.1), and `zmij_v3` (AVX2) (run on an AMD Ryzen CPU which has a
-Zen5 core, with g++16).  All plots are available in the [results](result)
-subdirectory.
+Zen5 core, with g++16).  The same plots from an Intel Core i9-13900KF (Raptor
+Lake) are linked below each plot.  All plots are available in the
+[results](result) subdirectory.
 
 Besides the new algorithms, this fork adds to the original benchmark:
 
@@ -79,8 +82,9 @@ Besides the new algorithms, this fork adds to the original benchmark:
   turbo/thermal drift.
 
 The full sets of plots, including the 32-bit 64-bit and 128-bit variants of each
-mode, are in [result/plots_zen5/](result/plots_zen5/) and [result/plots_m5](result/plots_m5),
-respectively.  The Zen5 plots are avaialable from builds with GCC 16 and clang 21.
+mode, are in [result/plots_zen5/](result/plots_zen5/), [result/plots_i9/](result/plots_i9/)
+and [result/plots_m5](result/plots_m5), respectively.  The Zen5 and i9 plots are
+available from builds with GCC 16 and clang 21.
 
 ## The problem: benchmarking with perfect branch prediction
 
@@ -98,10 +102,14 @@ under non-pathological realistic workloads.
 
 ![bylength, 32-bit](result/plots_zen5/gcc16/bylength_32.png)
 *Shown: Zen5/gcc16.  Same plot: [Zen5/clang21](result/plots_zen5/clang21/bylength_32.png),
+[i9/gcc16](result/plots_i9/gcc16/bylength_32.png),
+[i9/clang21](result/plots_i9/clang21/bylength_32.png),
 [M5](result/plots_m5/bylength_32.png)*
 
 Even in this case the zmij algorithms are fast enough to be competitive, and
-they are the fastest for long digit strings.
+they are the fastest for long digit strings.  For unsigned numbers `triplet`
+is on a par with them; for signed numbers it pays for a branch on the sign,
+which is random in our test data.
 
 ## dtolnay's "unpredictable" mode
 
@@ -122,11 +130,14 @@ remaining data set in half based on length then the first branch will be 55%
 predictable, the second branch 83%, and so on.[^1]  So while this test does
 reflect some kinds of data, it is not as unpredictable as it may seem.
 
-![unpredictable, 32-bit](result/plots_m5/unpredictable_64.png)
+![unpredictable, 64-bit](result/plots_m5/unpredictable_64.png)
 *Shown: M5.  Same plot: [Zen5/gcc16](result/plots_zen5/gcc16/unpredictable_64.png),
-[Zen5/clang21](result/plots_zen5/clang21/unpredictable_64.png)*
+[Zen5/clang21](result/plots_zen5/clang21/unpredictable_64.png),
+[i9/gcc16](result/plots_i9/gcc16/unpredictable_64.png),
+[i9/clang21](result/plots_i9/clang21/unpredictable_64.png)*
 
-In spite of these caveats, zmij carves out a win.
+In spite of these caveats, zmij carves out a win.  Only `triplet` keeps up,
+for unsigned numbers of up to six digits.
 
 ## Admixture: measuring the cost of a mispredicted jump
 
@@ -138,13 +149,15 @@ branch separating the two lengths:
 
 ![admixture 5×6, 32-bit](result/plots_zen5/gcc16/admixture_32_5x6.png)
 *Shown: Zen5/gcc16.  Same plot: [Zen5/clang21](result/plots_zen5/clang21/admixture_32_5x6.png),
+[i9/gcc16](result/plots_i9/gcc16/admixture_32_5x6.png),
+[i9/clang21](result/plots_i9/clang21/admixture_32_5x6.png),
 [M5](result/plots_m5/admixture_32_5x6.png)*
 
 Two things stand out:
 
 * The zmij variants are flat, as expected — they have no length branches.
-  But amartin and yy, while branchy, are flat too: unlike the other
-  algorithms they happen to treat 5- and 6-digit numbers in the same
+  But amartin, jeaiii, triplet and yy, while branchy, are flat too: unlike
+  the other algorithms they happen to treat 5- and 6-digit numbers in the same
   branch, so this particular pair never makes them jump. (A pair that
   straddles one of their branch boundaries would produce the same hump —
   `--admix` lets you choose the pair.)
@@ -170,6 +183,8 @@ digits this amortizes over the whole range of lengths tested.
 
 ![loguniform 1–10 digits, 32-bit](result/plots_zen5/gcc16/loguniform_32_1_10.png)
 *Shown: Zen5/gcc16.  Same plot: [Zen5/clang21](result/plots_zen5/clang21/loguniform_32_1_10.png),
+[i9/gcc16](result/plots_i9/gcc16/loguniform_32_1_10.png),
+[i9/clang21](result/plots_i9/clang21/loguniform_32_1_10.png),
 [M5](result/plots_m5/loguniform_32_1_10.png)*
 
 Every zmij variant — including the scalar, non-SIMD one — beats every branchy
@@ -177,13 +192,16 @@ implementation, and it does so by a distance.  Numbers that span the
 whole range are probably seldom enough to dimiss this as artificial, so we
 also show the restriction to numbers with one to four digits.
 
-![loguniform 1–4 digits, 32-bit](result/plots_m5/loguniform_64_1_4.png)
+![loguniform 1–4 digits, 64-bit](result/plots_m5/loguniform_64_1_4.png)
 *Shown: M5.  Same plot: [Zen5/gcc16](result/plots_zen5/gcc16/loguniform_64_1_4.png),
-[Zen5/clang21](result/plots_zen5/clang21/loguniform_64_1_4.png)*
+[Zen5/clang21](result/plots_zen5/clang21/loguniform_64_1_4.png),
+[i9/gcc16](result/plots_i9/gcc16/loguniform_64_1_4.png),
+[i9/clang21](result/plots_i9/clang21/loguniform_64_1_4.png)*
 
-Again, zmij is at the top.  In the case where a 64 bit integer between one
-and four digits is input (not shown), `tmueller` and `yy` beat the zmij's
-`scalar` fallback algorithms, but the SIMD variants come out at top.
+Again, zmij is at the top, with `triplet` right behind it for unsigned
+numbers.  In this case, where a 64 bit integer between one and four digits is
+input, `triplet`, `yy` and `tmueller` beat the zmij's `scalar` fallback
+algorithms, but the SIMD variants come out at top.
 
 
 ## Byte serialization
@@ -196,15 +214,21 @@ than lengths, so three-digit numbers dominate.  We also added the `toy256`
 algorithm for this case, a specialized converter that takes an integer,
 and then looks up the string corresponding to its lowest eight bits in a 256
 entry table.  This algorithm is so fast that in the benchmark run used to
-create the plots it actually beat the do-nothing (`null`) version.
+create the plots it cannot be told apart from the do-nothing (`null`) version,
+and for `i32` it actually beat it.
 
 ![uniform 0–255, 32-bit](result/plots_zen5/gcc16/uniform_32_0_255.png)
 *Shown: Zen5/gcc16.  Same plot: [Zen5/clang21](result/plots_zen5/clang21/uniform_32_0_255.png),
+[i9/gcc16](result/plots_i9/gcc16/uniform_32_0_255.png),
+[i9/clang21](result/plots_i9/clang21/uniform_32_0_255.png),
 [M5](result/plots_m5/uniform_32_0_255.png)*
 
-Of the general algorithms again zmij comes out at top.  The `tmueller`
-algorithm beats the v1 (SSE2) version, but even the fallback `zmij_scalar`
-beats everything else.
+Of the general algorithms `triplet` and zmij come out at top.  `triplet`
+needs a single table lookup for numbers of up to three digits, which puts it
+level with the zmij SIMD variants for `u32` and, as there are no negative
+numbers in this test, ahead of them for `i32`; on the i9 it is ahead for both.
+The `tmueller` algorithm beats the v1 (SSE2) version, but even the fallback
+`zmij_scalar` beats all the remaining algorithms.
 
 ## 128-bit support
 
@@ -215,7 +239,9 @@ roster do not provide 128-bit conversion and are skipped for that width:
 
 ![bylength, 128-bit](result/plots_m5/bylength_128.png)
 *Shown: M5.  Same plot: [Zen5/gcc16](result/plots_zen5/gcc16/bylength_128.png),
-[Zen5/clang21](result/plots_zen5/clang21/bylength_128.png)*
+[Zen5/clang21](result/plots_zen5/clang21/bylength_128.png),
+[i9/gcc16](result/plots_i9/gcc16/bylength_128.png),
+[i9/clang21](result/plots_i9/clang21/bylength_128.png)*
 
 For 128-bit types the admixture mode gains extra sweeps (`straddle64`,
 `straddle1e32`) that mix values just below and just above zmij's internal
@@ -264,6 +290,8 @@ Useful driver options (`itoa --help`):
   unpredictable-mode algorithm.
 * [zmij](https://github.com/vitaut/zmij): the BCD conversion codes that were
   adapted for the `zmij-*` algorithms in this benchmark.
+* Torsten Steitz's `triplet`, taken from
+  [format-benchmark](https://github.com/fmtlib/format-benchmark/pull/36).
 
 [^swar]: SWAR = SIMD Within A Register, a technique to process multiple
 data items simultaneously without using SIMD (Single Instruction Multiple
