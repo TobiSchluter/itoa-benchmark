@@ -43,7 +43,8 @@ converting an `int64_t` takes less than a nanosecond.
 # itoa Benchmark with zmij-based branchfree algorithms
 
 This repository is a fork of [Milo Yip's itoa-benchmark](https://github.com/miloyip/itoa-benchmark),
-which was enhanced to give a more realistic sampling of the pitfalls of .
+which was enhanced to give a more realistic sampling in the presence of unpredictable
+branches in this kind of tight code.
 
 The code supports both aarch64 using NEON intrinsics and amd64 with specialized
 implementations for the microarchitecture levels v1 (SSE2), v2 (SSE4.1), and v3
